@@ -39,8 +39,11 @@ def test_chat_completions_usage_compatibility(db):
 def test_enterprise_codex_standard_pricing(db):
     million = 1_000_000
     expected = {
+        "gpt-6.2-astra": 40.4,
+        "gpt-6.2-sol": 10.1,
         "gpt-6-astra": 51.0,
         "gpt-6.1-sol": 10.1,
+        "gpt-6.1-terra": 5.05,
         "gpt-6-sol": 10.2,
         "gpt-6-luna": 0.51,
         "gpt-5.6-sol": 20.4,
@@ -54,6 +57,9 @@ def test_enterprise_codex_standard_pricing(db):
         assert db.compute_cost(model, million, million, 0, million) == cost
 
     assert db.compute_cost("gpt-6.1-sol", million, million, 0, 0) == 12.0
+    assert db.compute_cost("gpt-6.2-astra", million, million, 0, 0) == 48.0
+    assert db.compute_cost("gpt-6.2-sol", million, million, 0, 0) == 12.0
+    assert db.compute_cost("gpt-6.1-terra", million, million, 0, 0) == 6.0
 
 
 def test_codex_astra_cache_writes_are_not_billed(db):

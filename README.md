@@ -90,8 +90,11 @@ python3 manage.py report --days 7
 
 | 模型 | 输入 | 缓存输入 | 输出 |
 |---|---:|---:|---:|
+| `gpt-6.2-astra` | 8.00 | 0.40 | 40.00 |
+| `gpt-6.2-sol` | 2.00 | 0.10 | 10.00 |
 | `gpt-6-astra` | 10.00 | 1.00 | 50.00 |
 | `gpt-6.1-sol` | 2.00 | 0.10 | 10.00 |
+| `gpt-6.1-terra` | 1.00 | 0.05 | 5.00 |
 | `gpt-6-sol` | 2.00 | 0.20 | 10.00 |
 | `gpt-6-luna` | 0.10 | 0.01 | 0.50 |
 | `gpt-5.6-sol` | 4.00 | 0.40 | 20.00 |
@@ -101,7 +104,7 @@ python3 manage.py report --days 7
 | `gpt-5.3-codex` | 1.75 | 0.175 | 14.00 |
 | `gpt-5.2` | 1.75 | 0.175 | 14.00 |
 
-价格来源：[ChatGPT Enterprise Token 费率卡](https://help.openai.com/zh-hans-cn/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing)。费用根据 relay 实际解析到的输入、输出、缓存输入和缓存写入 token 计算；GPT-6 Astra 的 Codex cache write 按官方费率卡计为 0。费率卡没有列出 `gpt-reserve`，因此该模型仍按未知模型处理并显示 $0。缓存输入 token 是输入总 token 的子集，不会重复按普通输入价格计费。当前按 Standard 模式估算，不包含 Fast、长上下文或区域处理等额外费率。
+价格来源：[OpenAI Codex 定价](https://developers.openai.com/codex/pricing)和[ChatGPT Enterprise Token 费率卡](https://help.openai.com/zh-hans-cn/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing)。费用根据 relay 实际解析到的输入、输出、缓存输入和缓存写入 token 计算；GPT-6 Astra 的 Codex cache write 按官方费率卡计为 0。`gpt-reserve` 未列价，仍按未知模型处理并显示 $0（不代表免费）。缓存输入 token 是输入总 token 的子集，不会重复按普通输入价格计费。当前按 Standard 模式估算，不包含 Fast、长上下文或区域处理等额外费率。
 
 ### 重算历史费用
 
