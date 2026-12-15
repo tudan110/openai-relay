@@ -15,6 +15,7 @@ DB_PATH = os.environ.get("RELAY_DB", os.path.join(_ROOT, "relay.db"))
 # USD per 1,000,000 tokens. Keep this table explicit because provider pricing
 # changes; unknown models use the configured fallback and remain estimates.
 PRICING = {
+    "gpt-6.3-astra": {"in": 8.0, "out": 40.0, "cw": 0.0, "cr": 0.40},
     "gpt-6.2-astra": {"in": 8.0, "out": 40.0, "cw": 0.0, "cr": 0.40},
     "gpt-6.2-sol": {"in": 2.0, "out": 10.0, "cw": 0.0, "cr": 0.10},
     "gpt-6-astra": {"in": 10.0, "out": 50.0, "cw": 0.0, "cr": 1.0},
