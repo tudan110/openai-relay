@@ -15,6 +15,7 @@ import os
 import sys
 import secrets
 import threading
+import tempfile
 import re
 from datetime import datetime, timezone, timedelta
 from html import escape
@@ -23,6 +24,7 @@ from urllib.parse import urlparse, parse_qs, quote
 from openai_relay import __version__
 from openai_relay import auth as relay_auth
 from openai_relay import db as relay_db
+from openai_relay import audit_db
 
 _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -247,6 +249,7 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         if set_cookie:
             self.send_header("Set-Cookie", set_cookie)
         self.end_headers()
@@ -324,6 +327,8 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
             return self._handle_stats()
         if path in ("/admin", "/admin/"):
             return self._handle_admin_page()
+        if path == "/admin/audit" or path.startswith("/admin/audit/"):
+            return self._handle_audit_page(path)
         if path.startswith("/admin/"):
             return self._handle_admin(path)
         return False
@@ -465,6 +470,79 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(404, {"error": "未知管理接口"})
         return True
 
+    def _handle_audit_page(self, path):
+        if self._scope_from_cookie() != "ALL" and _extract_key(self.headers) != ADMIN_KEY:
+            self._send_html(200, ADMIN_LOGIN_HTML())
+            return True
+        if self.command != "GET":
+            self._send_json(405, {"error": "只支持 GET"})
+            return True
+        if path == "/admin/audit/session":
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                username = q.get("user", [""])[0]
+                if "key" in q:
+                    session = audit_db.get_session(username, q.get("key", [""])[0])
+                else:
+                    session = audit_db.get_session(username, q.get("start", [""])[0], q.get("end", [""])[0])
+            except (ValueError, TypeError):
+                session = []
+            if not session:
+                self._send_html(404, "<meta charset=utf-8>会话不存在或已过期")
+            else:
+                self._send_html(200, render_audit_session_html(session))
+            return True
+        if path == "/admin/audit/user":
+            q = parse_qs(urlparse(self.path).query)
+            username = q.get("user", [""])[0]
+            if not username:
+                self._send_html(400, "<meta charset=utf-8>缺少用户")
+                return True
+            try:
+                page = max(1, int(q.get("page", ["1"])[0]))
+            except ValueError:
+                page = 1
+            total, sessions = audit_db.list_user_sessions(username, page=page)
+            self._send_html(200, render_audit_user_sessions_html(username, total, sessions, page,
+                                                                  q.get("partial", [""])[0] == "1"))
+            return True
+        if path.startswith("/admin/audit/"):
+            record_id = path.rsplit("/", 1)[-1]
+            if not record_id.isdigit():
+                self._send_json(404, {"error": "未找到记录"})
+                return True
+            item = audit_db.get_record(int(record_id))
+            if item is None:
+                self._send_json(404, {"error": "记录不存在或已过期"})
+                return True
+            self._send_html(200, render_audit_detail_html(item))
+            return True
+        q = parse_qs(urlparse(self.path).query)
+        username = q.get("user", [""])[0]
+        try:
+            page = max(1, int(q.get("page", ["1"])[0]))
+        except ValueError:
+            page = 1
+        self._send_html(200, render_audit_list_html(0, [], "", 1))
+        return True
+
+    def _record_audit(self, username, model, path, stream, status, request_body, response_body,
+                      response_complete=True):
+        self._audit_recorded = True
+        try:
+            if hasattr(response_body, "seek"):
+                response_body.seek(0)
+            audit_db.record(username, model, path, stream, status,
+                            request_body or b"", response_body or b"", response_complete)
+        except Exception as exc:
+            print(f"[audit] write failed for user={username}: {exc}", flush=True)
+        finally:
+            if hasattr(response_body, "close"):
+                response_body.close()
+            pending = getattr(self, "_audit_response_body", None)
+            if pending is not None and not pending.closed:
+                pending.close()
+
     # ----------------------------------------------------------- admin web UI
     def _handle_admin_page(self):
         """Server-rendered admin panel at /admin (cookie auth, scope 'ALL')."""
@@ -577,38 +655,50 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
         start = time.time()
         user = self.relay_user
         uname = user["username"]
-        qreason = relay_db.admit_request(user)
-        if qreason:
-            self._send_json(429, {"type": "error", "error": {
-                "type": "rate_limit_error", "message": qreason}})
-            return
-
         path = urlparse(self.path).path
-        allowed = ("/v1/responses", "/responses") if UPSTREAM_AUTH_MODE == "codex_auth_file" else (
-            "/v1/responses", "/v1/chat/completions", "/responses", "/chat/completions",
-            "/v1/models", "/models",
-        )
-        if path not in allowed:
-            self._send_json(404, {"error": {"message": "unsupported endpoint"}})
-            return
-        upstream_path = self._upstream_path(self.path)
         content_len = int(self.headers.get("Content-Length", 0) or 0)
         if content_len > MAX_BODY_BYTES:
             self._send_json(413, {"error": {"message": "request body too large"}})
             return
         body = self.rfile.read(content_len) if content_len else None
+        original_body = body
+        audit_response_body = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
+        self._audit_response_body = audit_response_body
+        self._audit_recorded = False
+        audit_status = 502
         is_stream = False
         model = ""
+        qreason = relay_db.admit_request(user)
+        if qreason:
+            err_body = json.dumps({"type": "error", "error": {
+                "type": "rate_limit_error", "message": qreason}}, ensure_ascii=False).encode()
+            self._send_json(429, json.loads(err_body))
+            self._record_audit(uname, model, path, False, 429, original_body, err_body)
+            return
+        allowed = ("/v1/responses", "/responses") if UPSTREAM_AUTH_MODE == "codex_auth_file" else (
+            "/v1/responses", "/v1/chat/completions", "/responses", "/chat/completions",
+            "/v1/models", "/models",
+        )
+        if path not in allowed:
+            err_body = b'{"error":{"message":"unsupported endpoint"}}'
+            self._send_json(404, json.loads(err_body))
+            self._record_audit(uname, model, path, False, 404, original_body, err_body)
+            return
+        upstream_path = self._upstream_path(self.path)
         if body and method == "POST":
             try:
                 request_data = json.loads(body)
                 if not isinstance(request_data, dict):
-                    self._send_json(400, {"error": {"message": "request body must be a JSON object"}})
+                    err_body = json.dumps({"error": {"message": "request body must be a JSON object"}}).encode()
+                    self._send_json(400, json.loads(err_body))
+                    self._record_audit(uname, model, path, False, 400, original_body, err_body)
                     return
                 if UPSTREAM_AUTH_MODE == "codex_auth_file":
                     request_data = prepare_codex_request(request_data)
                     if not request_data.get("stream"):
-                        self._send_json(400, {"error": {"message": "Codex upstream requires stream=true"}})
+                        err_body = json.dumps({"error": {"message": "Codex upstream requires stream=true"}}).encode()
+                        self._send_json(400, json.loads(err_body))
+                        self._record_audit(uname, model, path, False, 400, original_body, err_body)
                         return
                     body = json.dumps(request_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 is_stream = bool(request_data.get("stream", False))
@@ -621,13 +711,17 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
         try:
             token, account_id = get_upstream_credentials()
         except relay_auth.CredentialError:
-            self._send_json(503, {"error": {"message": "upstream credentials are unavailable"}})
+            err_body = json.dumps({"error": {"message": "upstream credentials are unavailable"}}).encode()
+            self._send_json(503, json.loads(err_body))
+            self._record_audit(uname, model, path, is_stream, 503, original_body, err_body)
             relay_db.record_usage(uname, self.relay_key, model, is_stream, 503,
                                   0, 0, 0, 0, int((time.time() - start) * 1000), path,
                                   error="upstream credentials unavailable", client=client)
             return
         if not token:
-            self._send_json(503, {"error": {"message": "upstream API credentials are not configured"}})
+            err_body = json.dumps({"error": {"message": "upstream API credentials are not configured"}}).encode()
+            self._send_json(503, json.loads(err_body))
+            self._record_audit(uname, model, path, is_stream, 503, original_body, err_body)
             relay_db.record_usage(uname, self.relay_key, model, is_stream, 503,
                                   0, 0, 0, 0, int((time.time() - start) * 1000), path,
                                   error="upstream credentials unavailable", client=client)
@@ -647,6 +741,7 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
             conn = get_conn()
             conn.request(method, upstream_path, body=body, headers=fwd_headers)
             resp = conn.getresponse()
+            audit_status = resp.status
             in_t = out_t = cw = cr = 0
             if is_stream and 200 <= resp.status < 300:
                 self.send_response(resp.status)
@@ -661,6 +756,7 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
                     chunk = resp.read(4096)
                     if not chunk:
                         break
+                    audit_response_body.write(chunk)
                     self.wfile.write(f"{len(chunk):X}\r\n".encode())
                     self.wfile.write(chunk)
                     self.wfile.write(b"\r\n")
@@ -671,6 +767,7 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
                 in_t, out_t, cw, cr = relay_db.parse_stream_usage(stream_text)
             else:
                 resp_body = resp.read()
+                audit_response_body.write(resp_body)
                 self.send_response(resp.status)
                 headers_sent = True
                 for hdr, val in resp.getheaders():
@@ -682,6 +779,8 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
                 if 200 <= resp.status < 300:
                     in_t, out_t, cw, cr = relay_db.parse_nonstream_usage(resp_body)
 
+            self._record_audit(uname, model, path, is_stream, audit_status,
+                               original_body, audit_response_body)
             relay_db.record_usage(uname, self.relay_key, model, is_stream, resp.status,
                                   in_t, out_t, cw, cr, int((time.time() - start) * 1000),
                                   path, client=client)
@@ -692,9 +791,19 @@ class OpenAIRelayHandler(http.server.BaseHTTPRequestHandler):
         except BrokenPipeError:
             if conn:
                 conn.close()
+            self._record_audit(uname, model, path, is_stream, audit_status,
+                               original_body, audit_response_body, False)
         except Exception as exc:
             if conn:
                 conn.close()
+            if not self._audit_recorded and not headers_sent:
+                err_body = b'{"error":{"message":"upstream request failed"}}'
+                self._record_audit(uname, model, path, is_stream, 502,
+                                   original_body, err_body)
+            elif (not self._audit_recorded and not audit_response_body.closed
+                  and audit_response_body.tell() > 0):
+                self._record_audit(uname, model, path, is_stream, audit_status,
+                                   original_body, audit_response_body, False)
             relay_db.record_usage(uname, self.relay_key, model, is_stream, 502,
                                   0, 0, 0, 0, int((time.time() - start) * 1000),
                                   path, error=str(exc)[:200], client=client)
@@ -1825,6 +1934,204 @@ def ADMIN_LOGIN_HTML(error=False):
     )
 
 
+def render_audit_list_html(total, records, username="", page=1):
+    users = audit_db.list_audit_users()
+    groups = []
+    for user in users:
+        name = str(user["username"])
+        last_seen = time.strftime("%Y-%m-%d %H:%M", time.localtime(user["last_ts"] / 1000))
+        groups.append(
+            f"<details class=user-group data-user='{escape(name, quote=True)}'>"
+            f"<summary><span class=uname>{escape(name)}</span>"
+            f"<span class=summary-meta>{user['session_count']} 个会话 · {user['request_count']} 次请求 · 最近 {last_seen}</span></summary>"
+            "<div class=session-content><p class=loading>展开后加载会话…</p></div></details>"
+        )
+    return (
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<title>会话审计 · OpenAI Relay</title><style>"
+        "body{font:14px system-ui,sans-serif;margin:32px;background:#f7f7f5;color:#222}"
+        "main{max-width:1200px;margin:auto;background:white;padding:24px;border-radius:12px}"
+        "a{color:#176b58;text-decoration:none}.user-group{border:1px solid #ddd;border-radius:9px;margin:10px 0;overflow:hidden}"
+        ".user-group summary{cursor:pointer;list-style:none;background:#f1f2f4;padding:14px;display:flex;gap:12px;align-items:center}"
+        ".user-group summary::-webkit-details-marker{display:none}.user-group summary:before{content:'›';font-size:20px;width:14px;color:#666}"
+        ".user-group[open] summary:before{content:'⌄'}.uname{font-weight:650}.summary-meta,.meta{color:#666;font-size:13px}"
+        ".session-content{padding:12px 16px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}"
+        ".session{display:block;text-decoration:none;border:1px solid #ddd;border-radius:10px;padding:14px;color:#222}"
+        ".title{font-weight:650}.preview,.meta{color:#666;margin-top:7px;font-size:13px}.pages{display:flex;justify-content:space-between;margin-top:18px}"
+        ".loading{color:#666;font-size:13px}button{padding:7px 10px}</style><main>"
+        "<p><a href='/admin'>← 管理后台</a></p><h1>会话审计</h1>"
+        f"<p>{len(users)} 个用户 · 共 {sum(u['session_count'] for u in users)} 个会话；记录保留 3 个月。</p>"
+        + ("".join(groups) or "<p>暂无审计记录</p>")
+        + "<script>(function(){document.querySelectorAll('.user-group').forEach(function(g){g.addEventListener('toggle',function(){"
+        "if(!g.open||g.dataset.loaded==='1')return;var box=g.querySelector('.session-content');"
+        "fetch('/admin/audit/user?partial=1&user='+encodeURIComponent(g.dataset.user),{credentials:'same-origin'})"
+        ".then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text()})"
+        ".then(function(html){box.innerHTML=html;g.dataset.loaded='1'})"
+        ".catch(function(){box.innerHTML='<p class=loading>加载失败，请重新折叠后再展开。</p>';g.dataset.loaded='0'})"
+        "})});document.addEventListener('click',function(e){var b=e.target.closest('.pages button');if(!b)return;"
+        "var g=b.closest('.user-group');if(!g)return;var box=g.querySelector('.session-content');"
+        "fetch('/admin/audit/user?partial=1&page='+b.dataset.page+'&user='+encodeURIComponent(g.dataset.user),{credentials:'same-origin'})"
+        ".then(function(r){return r.text()}).then(function(h){box.innerHTML=h})});})();</script></main>"
+    )
+
+
+def render_audit_user_sessions_html(username, total, sessions, page=1, partial=False):
+    cards = []
+    for row in sessions:
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["end_ts"] / 1000))
+        title = _audit_preview(row.get("preview") or row.get("model") or "会话记录")
+        cards.append(
+            f"<a class=session href='/admin/audit/session?user={quote(str(username), safe='')}&key={quote(str(row['session_key']), safe='')}'>"
+            f"<div class=title>{escape(title)}</div>"
+            f"<div class=preview>{escape(str(row.get('model') or ''))} · {escape(str(row.get('path') or ''))} · HTTP {row['status']}</div>"
+            f"<div class=meta>{when} · {row['request_count']} 次请求</div></a>"
+        )
+    prev_link = (f"<button data-page='{page-1}'>上一页</button>" if page > 1 else "")
+    next_link = (f"<button data-page='{page+1}'>下一页</button>" if (page - 1) * 50 + len(sessions) < total else "")
+    body = ("<div class=grid>" + "".join(cards) + "</div>" if cards else "<p>暂无会话记录</p>")
+    nav = f"<div class=pages>{prev_link}<span>第 {page} 页，共 {total} 个会话</span>{next_link}</div>"
+    if partial:
+        return body + nav
+    return "<main><p><a href='/admin/audit'>← 返回用户分组</a></p><h1>" + escape(username) + "</h1>" + body + nav + "</main>"
+
+
+def _audit_preview(value):
+    return " ".join(str(value).split())[:120]
+
+
+def _audit_message_text(value):
+    """Extract readable text from common Chat Completions and Responses payloads."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(text for item in value if (text := _audit_message_text(item)))
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        if isinstance(value.get("content"), (str, list)):
+            return _audit_message_text(value["content"])
+        if isinstance(value.get("parts"), list):
+            return _audit_message_text(value["parts"])
+    return ""
+
+
+def _audit_chat_messages(raw, role):
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except (ValueError, AttributeError):
+        data = None
+    if data is None and role == "assistant":
+        # Streamed Responses and Chat Completions are stored as SSE frames.
+        streamed = []
+        for line in raw.decode("utf-8", "replace").splitlines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                continue
+            kind = event.get("type", "")
+            if kind in ("response.output_text.delta", "response.refusal.delta") and isinstance(event.get("delta"), str):
+                if not streamed or streamed[-1][0] != "assistant":
+                    streamed.append(("assistant", ""))
+                streamed[-1] = ("assistant", streamed[-1][1] + event["delta"])
+            elif kind == "content_block_delta":
+                delta = event.get("delta", {})
+                if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+                    if not streamed or streamed[-1][0] != "assistant":
+                        streamed.append(("assistant", ""))
+                    streamed[-1] = ("assistant", streamed[-1][1] + delta["text"])
+            else:
+                choices = event.get("choices", [])
+                for choice in choices:
+                    delta = choice.get("delta", {}) if isinstance(choice, dict) else {}
+                    content = delta.get("content") if isinstance(delta, dict) else None
+                    text = _audit_message_text(content)
+                    if text:
+                        if not streamed or streamed[-1][0] != "assistant":
+                            streamed.append(("assistant", ""))
+                        streamed[-1] = ("assistant", streamed[-1][1] + text)
+        return [(r, t) for r, t in streamed if t.strip()]
+    messages = []
+    if isinstance(data, dict):
+        if role == "user":
+            inputs = data.get("messages", [])
+            if not inputs and "input" in data:
+                inputs = data["input"]
+            if isinstance(inputs, dict):
+                inputs = [inputs]
+            if isinstance(inputs, list):
+                messages.extend((str(m.get("role", "user")), _audit_message_text(m.get("content", m.get("text", ""))))
+                                for m in inputs if isinstance(m, dict))
+        else:
+            choices = data.get("choices", [])
+            for choice in choices:
+                msg = choice.get("message", {}) if isinstance(choice, dict) else {}
+                if isinstance(msg, dict) and msg.get("content"):
+                    messages.append(("assistant", _audit_message_text(msg["content"])))
+            output = data.get("output", [])
+            if isinstance(output, list):
+                for item in output:
+                    if isinstance(item, dict) and item.get("type") == "message":
+                        messages.append((item.get("role", "assistant"), _audit_message_text(item.get("content", []))))
+    return [(r, t) for r, t in messages if t.strip()]
+
+
+def render_audit_detail_html(item):
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["ts"] / 1000))
+    request_text = item["request_body"].decode("utf-8", "replace")
+    response_text = item["response_body"].decode("utf-8", "replace")
+    messages = _audit_chat_messages(item["request_body"], "user") + _audit_chat_messages(item["response_body"], "assistant")
+    chat = "".join(f"<div class='bubble {('user' if role == 'user' else 'assistant')}'><b>{'用户' if role == 'user' else '助手'}</b><div>{escape(text)}</div></div>" for role, text in messages)
+    return (
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<title>审计记录 · OpenAI Relay</title><style>"
+        "body{font:14px system-ui,sans-serif;margin:32px;background:#f7f7f5;color:#222}"
+        "main{max-width:1200px;margin:auto;background:white;padding:24px;border-radius:12px}"
+        "pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#20242a;color:#fff;padding:16px;border-radius:8px;max-height:70vh;overflow:auto}"
+        "a{color:#176b58}.meta{color:#555}.timeline{max-width:900px;margin:24px auto}.bubble{padding:14px 18px;border-radius:16px;margin:14px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}.user{background:#e9eef8;margin-left:15%}.assistant{background:#f4f4f2;margin-right:15%}"
+        "</style><main>"
+        "<p><a href='/admin/audit'>← 返回会话列表</a></p><h1>会话记录</h1>"
+        f"<p class=meta>用户：{escape(str(item['username']))}　时间：{when}　模型：{escape(str(item['model'] or ''))}"
+        f"　接口：{escape(str(item['path']))}　状态：{item['status']}　{'流式' if item['stream'] else '非流式'}</p>"
+        + ("<p><b>注意：客户端连接中断，记录中的回复可能不完整。</b></p>"
+           if not item["response_complete"] else "")
+        + "<h2>对话内容</h2><div class=timeline>" + (chat or "<p>未能从该请求格式中提取文本内容。</p>") + "</div>"
+        + f"<details><summary>查看完整请求</summary><pre>{escape(request_text)}</pre></details>"
+        f"<details><summary>查看完整回复</summary><pre>{escape(response_text)}</pre></details></main>"
+    )
+
+
+def render_audit_session_html(items):
+    first, last = items[0], items[-1]
+    title = _audit_preview(next((row.get("preview", "") for row in items if row.get("preview")), "用户会话"))
+    blocks = []
+    for item in items:
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["ts"] / 1000))
+        blocks.append(f"<h3>{when} · {escape(str(item['model'] or ''))} · {escape(str(item['path']))} · HTTP {item['status']}</h3>")
+        messages = _audit_chat_messages(item["request_body"], "user") + _audit_chat_messages(item["response_body"], "assistant")
+        if messages:
+            blocks.extend(f"<div class='bubble {'user' if role == 'user' else 'assistant'}'><b>{'用户' if role == 'user' else '助手'}</b><div>{escape(text)}</div></div>" for role, text in messages)
+        else:
+            blocks.append("<p>该请求格式无法提取文本消息，可展开查看原始数据。</p>")
+        req = item["request_body"].decode("utf-8", "replace")
+        resp = item["response_body"].decode("utf-8", "replace")
+        blocks.append(f"<details><summary>原始请求与回复</summary><h4>请求</h4><pre>{escape(req)}</pre><h4>回复</h4><pre>{escape(resp)}</pre></details>")
+    return (
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        f"<title>{escape(title)} · 会话审计</title><style>body{{font:14px system-ui,sans-serif;margin:24px;background:#f7f7f5;color:#222}}"
+        "main{max-width:1000px;margin:auto;background:white;padding:24px;border-radius:12px}a{color:#176b58}"
+        ".meta{color:#666}.bubble{padding:14px 18px;border-radius:16px;margin:14px 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}"
+        ".user{background:#e9eef8;margin-left:15%}.assistant{background:#f4f4f2;margin-right:15%}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#20242a;color:white;padding:14px;max-height:50vh;overflow:auto}"
+        "</style><main><p><a href='/admin/audit'>← 返回会话列表</a></p>"
+        f"<h1>{escape(title)}</h1><p class=meta>用户：{escape(str(first['username']))} · {len(items)} 次请求 · 按会话标识与请求上下文归组</p>"
+        + "".join(blocks) + "</main>"
+    )
+
+
 def render_admin_html(msg=""):
     users = relay_db.list_users()
     total = len(users)
@@ -1849,6 +2156,7 @@ def render_admin_html(msg=""):
         "<div class=topbar><div><h1>⚙️ 管理后台</h1>"
         f"<span class=meta>共 {total} 个用户 · {enabled} 个启用中</span></div>"
         "<div><a class=navlink href=/stats>📊 用量</a>"
+        "<a class=navlink href=/admin/audit>🧾 会话审计</a>"
         "<a class=navlink href='/admin?logout=1'>退出</a></div></div>",
         banner,
         # ── create user ──
@@ -1963,6 +2271,9 @@ class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
 
 def main():
     relay_db.init_db()
+    audit_db.init_db()
+    audit_db.backfill_sessions()
+    audit_db.start_cleanup()
     # Seed the optional legacy/transition key as a no-limit user so an existing
     # shared key keeps working during migration. Skipped when RELAY_LEGACY_KEY
     # is unset (CUSTOM_API_KEY == "").

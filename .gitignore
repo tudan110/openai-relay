@@ -1,6 +1,8 @@
 # Runtime data and credentials
 relay.db
 relay.db-*
+relay-audit.db
+relay-audit.db-*
 backups/
 *.sqlite
 *.sqlite-*

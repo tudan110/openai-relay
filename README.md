@@ -10,6 +10,7 @@
 - `GET /health`：健康检查
 - `GET /stats`：用户或管理员用量页面
 - `GET /admin`：管理员用户管理页面
+- `GET /admin/audit`：管理员会话审计（完整请求与回复，保留 3 个月）
 
 客户端通过 `cc-switch` 配置：
 
@@ -65,6 +66,7 @@ RELAY_ADMIN_KEY='change-me' OPENAI_API_KEY='upstream-key' python3 app.py
 |---|---|---|
 | `RELAY_PORT` | `55302` | 监听端口 |
 | `RELAY_DB` | `./relay.db` | SQLite 文件 |
+| `RELAY_AUDIT_DB` | `./relay-audit.db` | 独立的会话审计 SQLite 文件 |
 | `RELAY_ADMIN_KEY` | 启动时随机生成 | 管理后台和全员统计 key |
 | `RELAY_STRICT` | `0` | `1` 时拒绝未分配的 key |
 | `RELAY_PROXY_HOST` | `127.0.0.1` | HTTP CONNECT 代理 |
@@ -74,6 +76,8 @@ RELAY_ADMIN_KEY='change-me' OPENAI_API_KEY='upstream-key' python3 app.py
 | `OPENAI_UPSTREAM_PREFIX` | 按认证模式决定 | 上游 API 前缀 |
 | `OPENAI_API_KEY` | 空 | 标准模式上游凭据，不写入代码库 |
 | `CODEX_AUTH_FILE` | `~/.codex/auth.json` | Codex 模式服务器登录文件，不复制或提交 |
+
+会话审计记录通过用户认证、未超过请求体大小限制并进入代理处理的请求和完整回复，包括流式响应；仅管理员登录后可从 `/admin/audit` 查看。记录压缩存放在独立数据库中，超过 3 个日历月的数据会在启动时和每 6 小时清理。数据库及 SQLite WAL 文件默认权限为仅运行 relay 的操作系统用户可读写。审计内容可能含个人信息、源码或凭据；应用内管理员及服务器文件系统管理员均应视为可访问这些数据的主体。
 
 ## 用户管理
 
